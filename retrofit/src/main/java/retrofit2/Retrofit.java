@@ -236,7 +236,7 @@ public final class Retrofit {
               result = ServiceMethod.parseAnnotations(this, service, method);
             } catch (Throwable e) {
               // Remove the lock on failure. Any other locked threads will retry as a result.
-              serviceMethodCache.remove(method);
+              serviceMethodCache.remove(method, lock);
               throw e;
             }
             serviceMethodCache.put(method, result);
@@ -247,14 +247,14 @@ public final class Retrofit {
 
       // Either the initial lookup or the attempt to put our lock in the map has returned someone
       // else's lock. This means they are doing the parsing, and will update the map before
-      // releasing
-      // the lock. Once we can take the lock, the map is guaranteed to contain the model or null.
+      // releasing the lock. Once we can take the lock, the map contains either the parsed model,
+      // null (if the other thread failed), or a new lock inserted by a third thread after failure.
       // Note: There's a chance that our effort to put a lock into the map has actually returned a
       // finished model instead of a lock. In that case this code will perform a pointless lock and
       // redundant lookup in the map of the same instance. This is rare, and ultimately harmless.
       synchronized (lookup) {
         Object result = serviceMethodCache.get(method);
-        if (result == null) {
+        if (!(result instanceof ServiceMethod<?>)) {
           // The other thread failed its parsing. We will retry (and probably also fail).
           continue;
         }
