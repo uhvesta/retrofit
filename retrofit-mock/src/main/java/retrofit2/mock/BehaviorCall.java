@@ -20,7 +20,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import java.io.IOException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
@@ -35,7 +35,11 @@ final class BehaviorCall<T> implements Call<T> {
   final ExecutorService backgroundExecutor;
   final Call<T> delegate;
 
-  private volatile @Nullable Future<?> task;
+  private final Object cancelLock = new Object();
+
+  @GuardedBy("cancelLock")
+  private @Nullable Thread sleepingThread;
+
   volatile boolean canceled;
 
   @GuardedBy("this")
@@ -72,56 +76,90 @@ final class BehaviorCall<T> implements Call<T> {
       if (executed) throw new IllegalStateException("Already executed");
       executed = true;
     }
-    task =
-        backgroundExecutor.submit(
-            new Runnable() {
-              boolean delaySleep() {
-                long sleepMs = behavior.calculateDelay(MILLISECONDS);
-                if (sleepMs > 0) {
-                  try {
-                    Thread.sleep(sleepMs);
-                  } catch (InterruptedException e) {
-                    callback.onFailure(BehaviorCall.this, new IOException("canceled", e));
-                    return false;
-                  }
-                }
-                return true;
-              }
-
-              @Override
-              public void run() {
+    final AtomicBoolean callbackDelivered = new AtomicBoolean();
+    backgroundExecutor.execute(
+        new Runnable() {
+          boolean delaySleep() {
+            long sleepMs = behavior.calculateDelay(MILLISECONDS);
+            if (sleepMs > 0) {
+              synchronized (cancelLock) {
                 if (canceled) {
-                  callback.onFailure(BehaviorCall.this, new IOException("canceled"));
-                } else if (behavior.calculateIsFailure()) {
-                  if (delaySleep()) {
-                    callback.onFailure(BehaviorCall.this, behavior.failureException());
-                  }
-                } else if (behavior.calculateIsError()) {
-                  if (delaySleep()) {
-                    //noinspection unchecked An error response has no body.
-                    callback.onResponse(
-                        BehaviorCall.this, (Response<T>) behavior.createErrorResponse());
-                  }
-                } else {
-                  delegate.enqueue(
-                      new Callback<T>() {
-                        @Override
-                        public void onResponse(Call<T> call, Response<T> response) {
-                          if (delaySleep()) {
-                            callback.onResponse(call, response);
-                          }
-                        }
-
-                        @Override
-                        public void onFailure(Call<T> call, Throwable t) {
-                          if (delaySleep()) {
-                            callback.onFailure(call, t);
-                          }
-                        }
-                      });
+                  return false;
+                }
+                sleepingThread = Thread.currentThread();
+              }
+              try {
+                Thread.sleep(sleepMs);
+              } catch (InterruptedException e) {
+                return false;
+              } finally {
+                synchronized (cancelLock) {
+                  sleepingThread = null;
+                  // Clear any interrupt delivered right as sleep returned before returning thread
+                  // to the executor pool.
+                  Thread.interrupted();
                 }
               }
-            });
+            }
+            return !canceled;
+          }
+
+          void deliverCanceled() {
+            if (callbackDelivered.compareAndSet(false, true)) {
+              callback.onFailure(BehaviorCall.this, new IOException("canceled"));
+            }
+          }
+
+          @Override
+          public void run() {
+            if (canceled) {
+              deliverCanceled();
+            } else if (behavior.calculateIsFailure()) {
+              if (delaySleep()) {
+                if (callbackDelivered.compareAndSet(false, true)) {
+                  callback.onFailure(BehaviorCall.this, behavior.failureException());
+                }
+              } else {
+                deliverCanceled();
+              }
+            } else if (behavior.calculateIsError()) {
+              if (delaySleep()) {
+                if (callbackDelivered.compareAndSet(false, true)) {
+                  //noinspection unchecked An error response has no body.
+                  callback.onResponse(
+                      BehaviorCall.this, (Response<T>) behavior.createErrorResponse());
+                }
+              } else {
+                deliverCanceled();
+              }
+            } else {
+              delegate.enqueue(
+                  new Callback<T>() {
+                    @Override
+                    public void onResponse(Call<T> call, Response<T> response) {
+                      if (delaySleep()) {
+                        if (callbackDelivered.compareAndSet(false, true)) {
+                          callback.onResponse(call, response);
+                        }
+                      } else {
+                        deliverCanceled();
+                      }
+                    }
+
+                    @Override
+                    public void onFailure(Call<T> call, Throwable t) {
+                      if (delaySleep()) {
+                        if (callbackDelivered.compareAndSet(false, true)) {
+                          callback.onFailure(call, t);
+                        }
+                      } else {
+                        deliverCanceled();
+                      }
+                    }
+                  });
+            }
+          }
+        });
   }
 
   @Override
@@ -163,11 +201,13 @@ final class BehaviorCall<T> implements Call<T> {
 
   @Override
   public void cancel() {
-    canceled = true;
-    Future<?> task = this.task;
-    if (task != null) {
-      task.cancel(true);
+    synchronized (cancelLock) {
+      canceled = true;
+      if (sleepingThread != null) {
+        sleepingThread.interrupt();
+      }
     }
+    delegate.cancel();
   }
 
   @Override
