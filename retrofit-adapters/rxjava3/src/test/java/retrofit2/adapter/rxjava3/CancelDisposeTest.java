@@ -20,14 +20,24 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import io.reactivex.rxjava3.core.Observable;
+import io.reactivex.rxjava3.core.Observer;
 import io.reactivex.rxjava3.disposables.Disposable;
+import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import okhttp3.Call;
 import okhttp3.OkHttpClient;
+import okhttp3.Request;
 import okhttp3.mockwebserver.MockWebServer;
+import okio.Timeout;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
+import retrofit2.Callback;
+import retrofit2.Response;
 import retrofit2.Retrofit;
 import retrofit2.http.GET;
 
@@ -78,5 +88,106 @@ public final class CancelDisposeTest {
     assertEquals(1, calls.size());
     calls.get(0).cancel();
     assertFalse(disposable.isDisposed());
+  }
+
+  @Test
+  public void disposeBeforeCallCancelPreventsOnError() throws InterruptedException {
+    CountDownLatch enqueued = new CountDownLatch(1);
+    CountDownLatch cancelEntered = new CountDownLatch(1);
+    CountDownLatch failureDelivered = new CountDownLatch(1);
+    AtomicReference<Callback<String>> callbackRef = new AtomicReference<>();
+
+    retrofit2.Call<String> call =
+        new retrofit2.Call<String>() {
+          private volatile boolean canceled;
+
+          @Override
+          public Response<String> execute() {
+            throw new UnsupportedOperationException();
+          }
+
+          @Override
+          public void enqueue(Callback<String> callback) {
+            callbackRef.set(callback);
+            enqueued.countDown();
+          }
+
+          @Override
+          public boolean isExecuted() {
+            return true;
+          }
+
+          @Override
+          public void cancel() {
+            cancelEntered.countDown();
+            try {
+              failureDelivered.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              throw new AssertionError(e);
+            }
+            canceled = true;
+          }
+
+          @Override
+          public boolean isCanceled() {
+            return canceled;
+          }
+
+          @Override
+          public retrofit2.Call<String> clone() {
+            return this;
+          }
+
+          @Override
+          public Request request() {
+            return new Request.Builder().url("http://localhost/").build();
+          }
+
+          @Override
+          public Timeout timeout() {
+            return Timeout.NONE;
+          }
+        };
+
+    AtomicBoolean onErrorCalled = new AtomicBoolean();
+    AtomicReference<Disposable> disposableRef = new AtomicReference<>();
+    new CallEnqueueObservable<>(call)
+        .subscribe(
+            new Observer<Response<String>>() {
+              @Override
+              public void onSubscribe(Disposable d) {
+                disposableRef.set(d);
+              }
+
+              @Override
+              public void onNext(Response<String> response) {}
+
+              @Override
+              public void onError(Throwable e) {
+                onErrorCalled.set(true);
+              }
+
+              @Override
+              public void onComplete() {}
+            });
+
+    assertTrue(enqueued.await(5, TimeUnit.SECONDS));
+    Thread failThread =
+        new Thread(() -> {
+          try {
+            assertTrue(cancelEntered.await(5, TimeUnit.SECONDS));
+            callbackRef.get().onFailure(call, new IOException("boom"));
+          } catch (InterruptedException e) {
+            throw new AssertionError(e);
+          } finally {
+            failureDelivered.countDown();
+          }
+        });
+    failThread.start();
+
+    disposableRef.get().dispose();
+    failThread.join(5_000);
+
+    assertFalse(onErrorCalled.get());
   }
 }
