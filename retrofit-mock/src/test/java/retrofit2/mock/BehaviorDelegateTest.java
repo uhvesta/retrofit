@@ -25,9 +25,11 @@ import static org.junit.Assert.fail;
 import java.io.IOException;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import retrofit2.Call;
@@ -44,13 +46,13 @@ public final class BehaviorDelegateTest {
 
   private final IOException mockFailure = new IOException("Timeout!");
   private final NetworkBehavior behavior = NetworkBehavior.create(new Random(2847));
+  private MockRetrofit mockRetrofit;
   private DoWorkService service;
 
   @Before
   public void setUp() {
     Retrofit retrofit = new Retrofit.Builder().baseUrl("http://example.com").build();
-    MockRetrofit mockRetrofit =
-        new MockRetrofit.Builder(retrofit).networkBehavior(behavior).build();
+    mockRetrofit = new MockRetrofit.Builder(retrofit).networkBehavior(behavior).build();
     final BehaviorDelegate<DoWorkService> delegate = mockRetrofit.create(DoWorkService.class);
 
     service =
@@ -67,6 +69,15 @@ public final class BehaviorDelegateTest {
             return delegate.returning(failure).failure();
           }
         };
+  }
+
+  @After
+  public void tearDown() throws InterruptedException {
+    if (mockRetrofit != null && mockRetrofit.backgroundExecutor() instanceof ExecutorService) {
+      ExecutorService executor = (ExecutorService) mockRetrofit.backgroundExecutor();
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, SECONDS));
+    }
   }
 
   @Test
@@ -220,22 +231,22 @@ public final class BehaviorDelegateTest {
   }
 
   @Test
-  public void syncCanBeCanceled() throws IOException {
+  public void syncCanBeCanceled() throws IOException, InterruptedException {
     behavior.setDelay(10, SECONDS);
     behavior.setVariancePercent(0);
     behavior.setFailurePercent(0);
 
     final Call<String> call = service.response();
 
-    new Thread(
-            () -> {
-              try {
-                Thread.sleep(100);
-                call.cancel();
-              } catch (InterruptedException ignored) {
-              }
-            })
-        .start();
+    Thread cancelThread =
+        new Thread(() -> {
+          try {
+            Thread.sleep(100);
+            call.cancel();
+          } catch (InterruptedException ignored) {
+          }
+        });
+    cancelThread.start();
 
     try {
       call.execute();
@@ -244,6 +255,9 @@ public final class BehaviorDelegateTest {
       // Exact instance check as opposed to isInstanceOf's subtype checking.
       assertThat(e.getClass()).isEqualTo(IOException.class);
       assertThat(e).hasMessageThat().isEqualTo("canceled");
+    } finally {
+      cancelThread.join(5000);
+      assertThat(cancelThread.isAlive()).isFalse();
     }
   }
 
