@@ -33,6 +33,7 @@ import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.net.MalformedURLException;
 import java.net.URL;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1799,5 +1800,80 @@ public final class RetrofitTest {
     RuntimeException failure3 = assertThrows(IllegalArgumentException.class, service::method);
     assertThat(failure3).hasCauseThat().isSameInstanceAs(failure);
     assertThat(fails.get()).isEqualTo(3);
+  }
+
+  @Test
+  public void concurrentAnnotationParsingFailureRetriesWithoutClassCastException()
+      throws InterruptedException {
+    AtomicInteger attempts = new AtomicInteger();
+    CountDownLatch firstStarted = new CountDownLatch(1);
+    CountDownLatch allowFirstFail = new CountDownLatch(1);
+    RuntimeException failure = new RuntimeException("boom!");
+    Retrofit retrofit =
+        new Retrofit.Builder()
+            .baseUrl(server.url("/"))
+            .addConverterFactory(
+                new Converter.Factory() {
+                  @Nullable
+                  @Override
+                  public Converter<ResponseBody, ?> responseBodyConverter(
+                      Type type, Annotation[] annotations, Retrofit retrofit) {
+                    if (attempts.getAndIncrement() == 0) {
+                      firstStarted.countDown();
+                      try {
+                        allowFirstFail.await();
+                      } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                      }
+                    }
+                    throw failure;
+                  }
+                })
+            .build();
+    Annotated service = retrofit.create(Annotated.class);
+
+    AtomicReference<Throwable> result1 = new AtomicReference<>();
+    Thread thread1 =
+        new Thread(() -> {
+          try {
+            service.method();
+          } catch (Throwable t) {
+            result1.set(t);
+          }
+        });
+    thread1.start();
+    firstStarted.await();
+
+    AtomicReference<Throwable> result2 = new AtomicReference<>();
+    Thread thread2 =
+        new Thread(() -> {
+          try {
+            service.method();
+          } catch (Throwable t) {
+            result2.set(t);
+          }
+        });
+    AtomicReference<Throwable> result3 = new AtomicReference<>();
+    Thread thread3 =
+        new Thread(() -> {
+          try {
+            service.method();
+          } catch (Throwable t) {
+            result3.set(t);
+          }
+        });
+    thread2.start();
+    thread3.start();
+
+    allowFirstFail.countDown();
+    thread1.join();
+    thread2.join();
+    thread3.join();
+
+    for (AtomicReference<Throwable> result : Arrays.asList(result1, result2, result3)) {
+      Throwable thrown = result.get();
+      assertThat(thrown).isInstanceOf(IllegalArgumentException.class);
+      assertThat(thrown).hasCauseThat().isSameInstanceAs(failure);
+    }
   }
 }
